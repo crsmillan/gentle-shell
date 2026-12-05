@@ -10,6 +10,7 @@ import { Duplex, type Readable, type Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath } from "node:url";
 import { withoutInteractiveHost } from "./rpc-host.ts";
+import { PATH_CONSENT_TITLE } from "./path-consent-fence.ts";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
@@ -348,6 +349,8 @@ export function expandChildTools(tools: readonly string[], activeMcpTools: reado
 	if (tools.length === 0) return [];
 	const expanded: string[] = [];
 	for (const tool of tools) {
+		// The packaged YAML deny-all rule is policy, not a Pi tool selector.
+		if (tool === '"*": false') continue;
 		if (tool === "mcp") {
 			expanded.push("codemode", "tool_search", ...activeMcpTools);
 		} else if (/^mcp__[a-zA-Z0-9_-]+$/.test(tool)) {
@@ -1283,10 +1286,12 @@ export class AgentRunner {
 	}
 
 	// Task-mode subagents may ask the human through the host; background ones
-	// get their dialog cancelled so they never block on nobody.
+	// get their dialog cancelled so they never block on nobody. #3612: the
+	// outside-path confirmation goes to the host in both modes; a host without
+	// a UI cancels it, and a background child waits only while the human answers.
 	private async answer(id: string, request: TaskRequest, live: LiveTask, ask: AskRequest, raw: Record<string, unknown>): Promise<void> {
 		let answer: AskAnswer = { cancelled: true };
-		if (request.mode === "task") {
+		if (request.mode === "task" || (ask.method === "confirm" && ask.title === PATH_CONSENT_TITLE)) {
 			try {
 				answer = await this.hooks.askUser(id, ask, raw);
 			} catch {

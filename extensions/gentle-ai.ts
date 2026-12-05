@@ -34,7 +34,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isIndexedSkillTarget, isParentScratchReadTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, recordPathGrant } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isIndexedSkillTarget, isParentScratchReadTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -151,12 +151,12 @@ import {
 	type ProfilePinSource,
 	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
-import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone } from "../lib/session-profile-binding.ts";
+import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
 import type { SessionProfileAppendOutcome, SessionProfileAttachment } from "../lib/session-profile-append-controller.ts";
-import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
+import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveInheritedProfile, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
 import {
 	applyOrchestratorSettings,
 	readOrchestratorSettings,
@@ -12532,6 +12532,10 @@ function createGentleAiExtensionForTesting(
 	});
 	function shutdownSession(event: SessionShutdownEvent, context: ExtensionContext): void {
 		if (sessionProfiles.isCurrent(context.sessionManager)) {
+			// gentle-shell#3639: /new is a clean start and does not inherit a
+			// session-scoped profile; remember the choice so the new session can say so.
+			const binding = readSessionProfileBinding(context.sessionManager.getSessionId());
+			rememberSessionProfileLeftByNew(event.reason === "new" && binding?.origin === "user" ? binding.name : undefined, event.targetSessionFile);
 			clearSessionProfileBinding(context.sessionManager.getSessionId());
 			sessionProfiles.shutdown(context.sessionManager, event);
 		}
@@ -13056,6 +13060,22 @@ function createGentleAiExtensionForTesting(
 				appendSessionProfileStartupRecord(profileSession.attachment, startupProfile, ctx.sessionManager, permissionEnvironment);
 			}
 		} catch { /* The startup state stays unknown. */ }
+		const left = takeSessionProfileLeftByNew(ctx.sessionManager?.getSessionFile?.());
+		const dropped = event.reason === "new" ? left : undefined;
+		// A follow session never freezes; it uses the current defaults instead.
+		const follows = dropped !== undefined && startupProfile === undefined && profileFollowEnabled(permissionEnvironment);
+		let followed: { name?: string } | undefined;
+		try {
+			if (follows) followed = { name: resolveInheritedProfile({ cwd: ctx.sessionManager.getCwd(), configHome: gentleAiConfigHome() })?.name };
+		} catch { /* The current defaults stay unknown. */ }
+		const startedOn = startupProfile && startupProfile !== "none" ? startupProfile.name : followed?.name;
+		if (dropped !== undefined && dropped !== startedOn && permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
+			const known = startupProfile !== undefined || followed !== undefined;
+			const uses = startedOn !== undefined ? `"${startedOn}"` : known ? "no profile" : "its default profile";
+			const note = `Session profile "${dropped}" applied only to the previous session; this new session uses ${uses}. To use "${dropped}" here, open /gentle:profiles and choose Use in this session.`;
+			if (ctx.hasUI) ctx.ui.notify(note, "info");
+			else console.error(note);
+		}
 		// A3: only this session's own start applies its frozen full definition.
 		// The workflow mode remains live; launches still receive role routing only.
 		if (startupProfile && startupProfile !== "none" && permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1" && !profileFollowEnabled(permissionEnvironment)) {
@@ -13516,6 +13536,9 @@ function createGentleAiExtensionForTesting(
 		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, toolName, target)) return gateWithTargetRecheck();
 		const displayedTarget = sanitizeTerminalText(target);
 		if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") return { block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${displayedTarget}. Ask the user for an explicit safer plan.` };
+		// #3612: a child's dialog reaches a human only through a parent with a UI;
+		// otherwise it would be cancelled and read as a refusal nobody gave.
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1" && permissionEnvironment[PATH_CONSENT_PARENT_ASKS_ENV] !== "1") return { block: true, reason: `Gentle AI safety policy blocked the path access because no human could be asked to confirm it: ${displayedTarget}. The parent session must approve this path first, or launch the subagent with access to it.` };
 		if (!sessionId || !manager) return { block: true, reason: "Session identity is unavailable; access outside the session worktree is blocked." };
 		const epoch = reminderEpoch, modeEpoch = yolo.epoch();
 		let changed = false;
@@ -13523,9 +13546,9 @@ function createGentleAiExtensionForTesting(
 			try {
 				const scope = isReadOnlyPathTool(toolName)
 					? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
-					: "approval covers only this target for the rest of the session";
+					: "approval covers only this target, here and in subagents, for the rest of the session";
 				const message = `${toolName}: ${displayedTarget} (${scope})`;
-				if ((await ctx.ui.confirm("Allow access outside the session worktree?", message)) !== true) return false;
+				if ((await ctx.ui.confirm(PATH_CONSENT_TITLE, message)) !== true) return false;
 			} catch { return false; }
 			try {
 				changed = ctx.signal?.aborted === true || epoch !== reminderEpoch || modeEpoch !== yolo.epoch()
