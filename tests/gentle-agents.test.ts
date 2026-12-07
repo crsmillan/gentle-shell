@@ -7445,6 +7445,43 @@ test("between agent_end and agent_settled the parent run is still active, so chi
 	await fire("session_shutdown", ctx);
 });
 
+// #1517: Pi settles a run even when its agent_end never reached extensions
+// (a failed run whose failure events threw). The host is idle again and no
+// further turn boundary is coming, so child content that settles afterwards
+// must reach the parent at once instead of waiting for a boundary.
+for (const kind of ["completion", "notification"] as const) {
+	test(`#1517 a ${kind} after a run that settled without agent_end reaches the idle parent at once`, async () => {
+		const { pi, tools, fire, sent, userMessages, delivery } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		await fire("session_start", ctx);
+		await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Missed agent_end", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		await fire("agent_start", ctx);
+		await fire("agent_settled", ctx);
+		if (kind === "completion") {
+			harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+			harness.children[0].emit({ type: "agent_settled" });
+		} else {
+			harness.children[0].message({ id: "n1", kind: "notification", message: "progress" });
+		}
+		await tick();
+		const type = kind === "completion" ? "gentle-agents.result" : "gentle-agents.message";
+		assert.deepEqual(sent.map((entry) => [entry.message.customType, entry.options]), [[type, { triggerTurn: false }]], "the content is stored for the idle parent without a later boundary");
+		assert.equal(userMessages.length, 1, "the idle parent is woken once");
+		assert.deepEqual(delivery, [`custom:${type}`, "user"]);
+		await fire("agent_start", ctx);
+		await fire("turn_end", ctx);
+		await fire("agent_end", ctx);
+		await fire("agent_settled", ctx);
+		await tick();
+		assert.equal(sent.length, 1, "later boundaries never replay it");
+		assert.equal(userMessages.length, 1, "later boundaries never repeat the wake");
+		await fire("session_shutdown", ctx);
+	});
+}
+
 // sendUserMessage is fire-and-forget: an input handler can swallow the wake,
 // or the host can reject it, and neither emits an extension event. A wake
 // that never starts a run must not suppress later wakes beyond a bounded grace.
@@ -9706,3 +9743,397 @@ test("cross-session coordination tools are hidden behind codemode and named by a
 		await fire("session_shutdown", ctx);
 	}
 });
+
+// S19: a message reaches a child stuck in a command, and the parent sees which
+// command runs, since when and its latest output (redacted).
+async function runningExplore() {
+	const { pi, tools, fire } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	const started = await tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Long job", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	const status = async () => (await tools.get("subagent_status")!.execute("status", { task_id: id }, undefined, undefined, ctx)) as { content: Array<{ text: string }>; details: Record<string, unknown> };
+	return { tools, fire, ctx, id, child: harness.children[0], status };
+}
+
+test("S19: subagent_send_message with urgent interrupts the running tool; without it the message is still steered", async () => {
+	const { tools, fire, ctx, id, child } = await runningExplore();
+	try {
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
+		await tick();
+		const send = tools.get("subagent_send_message")!;
+		assert.equal((send.parameters as { properties: Record<string, { type: string }> }).properties.urgent?.type, "boolean");
+		assert.match((send as unknown as { description: string }).description, /urgent/);
+		const queued = await send.execute("plain", { task_id: id, message: "Also check lib/" }, undefined, undefined, ctx);
+		assert.equal(queued.content[0].text, `Message queued for task ${id}.`);
+		await tick();
+		assert.deepEqual(child.written.filter((command) => command.type === "steer" || command.type === "abort").map((command) => command.type), ["steer"], "a plain message keeps today's steer");
+		const urgent = await send.execute("urgent", { task_id: id, message: "Stop and report now", urgent: true }, undefined, undefined, ctx);
+		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt.`);
+		await tick();
+		assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
+		assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, "Stop and report now");
+		const status = await tools.get("subagent_status")!.execute("status", { task_id: id }, undefined, undefined, ctx);
+		assert.match(status.content[0].text, new RegExp(`^${id} · explore · running`));
+		const missing = await send.execute("missing", { task_id: "nope", message: "x", urgent: true }, undefined, undefined, ctx);
+		assert.equal(missing.content[0].text, "Error: task nope is not running.");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+test("S19: subagent_status shows the running tool, its redacted command, the elapsed time and the redacted latest output", async () => {
+	const { fire, ctx, child, status } = await runningExplore();
+	try {
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "GITHUB_TOKEN=ghp_abcdefghijklmnop pnpm test" } });
+		await tick();
+		assert.match((await status()).content[0].text, /\nrunning: bash · "GITHUB_TOKEN=\[redacted\] pnpm test" · since \d+s · no output yet$/);
+		child.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: "ok 1\nok 2\npassword: hunter2\n" }] } });
+		await tick();
+		const text = (await status()).content[0].text;
+		assert.match(text, /\nrunning: bash · "GITHUB_TOKEN=\[redacted\] pnpm test" · since \d+s · last output:\n  ok 1\n  ok 2\n  password: \[redacted\]$/);
+		assert.doesNotMatch(text, /ghp_|hunter2/);
+		child.emit({ type: "tool_execution_end", toolCallId: "t1", isError: false });
+		await tick();
+		assert.doesNotMatch((await status()).content[0].text, /running: /, "no line once the tool ended");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// S16 (#3357): the owning parent can check the live task's scratch assignment;
+// other sessions, task listings and finished tasks never expose it.
+test("S16: subagent_status names the live scratch only for the owning session's running task", async () => {
+	const { tools, fire, ctx, id, child, status } = await runningExplore();
+	try {
+		const first = await status();
+		const path = /\nscratch: (.+)$/m.exec(first.content[0].text)?.[1];
+		assert.ok(path && isAbsolute(path) && existsSync(path), "the owner sees the live assignment");
+		assert.equal(JSON.stringify(first.details).includes(path), false, "details never carry the path");
+		const listed = (await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx)).content[0].text;
+		assert.equal(listed.includes(path) || listed.includes("scratch:"), false, "task listings never expose the path");
+		const own = ctx.sessionManager.getSessionId;
+		ctx.sessionManager.getSessionId = () => "another-session";
+		try {
+			assert.doesNotMatch((await status()).content[0].text, /scratch:/, "another session never sees it");
+		} finally {
+			ctx.sessionManager.getSessionId = own;
+		}
+		rmSync(path, { recursive: true, force: true });
+		assert.match((await status()).content[0].text, /\nscratch: unavailable \(the scratch directory was removed\)$/m);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		await tick();
+		const finished = (await status()).content[0].text;
+		assert.match(finished, /· completed ·/);
+		assert.doesNotMatch(finished, /scratch:/, "a finished task exposes nothing");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// odd/tasks/rdd-root-causes.md S6: human decisions go through one prompt queue; each waiting dialog is a Herdr
+// blocked interval and automatic work never displaces a pending decision.
+const herdrBlocked = (h: { events: Array<{ name: string; data: unknown }> }) => h.events.filter(e => e.name === "herdr:blocked").map(e => e.data);
+const pendingAnswers = () => {
+	const answers: Array<(value: string | undefined) => void> = [];
+	const select = (_title: string, _options: string[]) => new Promise<string | undefined>(resolve => { answers.push(resolve); });
+	return { answers, select };
+};
+
+test("S6 #1466: parallel orchestrator_send_message calls each get their own consent prompt in turn", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toA = tool.execute("send-a", { recipient_session_id: "peer-a", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
+	const toB = tool.execute("send-b", { recipient_session_id: "peer-b", message: "to b", reason: "because peer B needs it" }, undefined, undefined, ctx);
+	await tick();
+	assert.equal(dialogs.length, 1, "the second consent prompt waits for the first instead of colliding with it");
+	assert.match(dialogs[0]!, /to peer-a\?/);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }], "#3679: the waiting consent reports Herdr blocked");
+	answers[0]!("Deny");
+	assert.match((await toA).content[0].text, /denied by user/);
+	await tick();
+	assert.equal(dialogs.length, 2, "the second prompt is shown once the first is answered");
+	assert.match(dialogs[1]!, /to peer-b\?/);
+	answers[1]!("Allow once");
+	assert.match((await toB).content[0].text, /accepted for delivery/);
+	assert.deepEqual(sent, ["peer-b"], "consent answers keep their meaning: Deny sends nothing, Allow once sends");
+	assert.deepEqual(herdrBlocked(h), [
+		{ active: true, label: "Cross-orchestrator message consent" }, { active: false },
+		{ active: true, label: "Cross-orchestrator message consent" }, { active: false },
+	]);
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 #1466: a session grant chosen in the first parallel prompt covers the queued send to the same recipient", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${sent.length}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const first = tool.execute("send-1", { recipient_session_id: "peer", message: "one", reason: "because the first update is needed" }, undefined, undefined, ctx);
+	const second = tool.execute("send-2", { recipient_session_id: "peer", message: "two", reason: "because the next update is needed" }, undefined, undefined, ctx);
+	await tick();
+	answers[0]!("Allow for this session");
+	await first;
+	assert.match((await second).content[0].text, /accepted for delivery/);
+	assert.equal(dialogs.length, 1, "the queued send re-checks the grant after the first prompt");
+	assert.deepEqual(sent, ["peer", "peer"]);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }, { active: false }], "#3679: a live grant opens no dialog and emits no edge");
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 #3679: foreign clone consent emits herdr:blocked while the dialog waits and clears it after", async () => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-3679-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const h = fakePi(), runtime = deps();
+		runtime.deps.env = { PATH: "/bin" };
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		let resolveConsent!: (answer: boolean) => void;
+		const { ctx } = fakeContext(fakeTui, () => new Promise<boolean>(resolve => { resolveConsent = resolve; }));
+		ctx.sessionManager.getCwd = () => parent;
+		await h.fire("session_start", ctx);
+		const pending = h.tools.get("subagent_run")!.execute("foreign", { agent: "explore", task: "Map", repository_root: foreign, mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Foreign clone consent" }]);
+		resolveConsent(true);
+		await pending;
+		assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Foreign clone consent" }, { active: false }]);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
+test("S6 #3657: relayed subagent dialogs report Herdr blocked and reach the host UI one at a time", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await fire("session_start", ctx);
+	const running = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask me" }, undefined, undefined, ctx);
+	await tick();
+	const child = harness.children[0]!;
+	child.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts", "b.ts"] });
+	child.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src", "lib"] });
+	await tick();
+	await tick();
+	assert.deepEqual(dialogs, ["select:❀ Which file?:a.ts|b.ts"], "the second relayed dialog waits for the first");
+	assert.deepEqual(herdrBlocked({ events }), [{ active: true, label: "Subagent dialog awaiting input" }]);
+	answers[0]!("b.ts");
+	await tick();
+	await tick();
+	assert.deepEqual(dialogs, ["select:❀ Which file?:a.ts|b.ts", "select:❀ Which dir?:src|lib"]);
+	answers[1]!("lib");
+	await tick();
+	await tick();
+	assert.deepEqual(child.written.filter((frame: { type?: string }) => frame.type === "extension_ui_response"), [
+		{ type: "extension_ui_response", id: "u1", value: "b.ts" },
+		{ type: "extension_ui_response", id: "u2", value: "lib" },
+	]);
+	assert.deepEqual(herdrBlocked({ events }), [
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+	]);
+	child.emit({ type: "agent_end", messages: [] });
+	child.emit({ type: "agent_settled" });
+	await running;
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 #3631: an automatic wake waits while a relayed human decision is pending and goes out after the answer", async () => {
+	const { pi, tools, fire, userMessages } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	let answer!: (value: boolean) => void;
+	const { ctx, dialogs } = fakeContext(undefined, () => new Promise<boolean>(resolve => { answer = resolve; }));
+	await fire("session_start", ctx);
+	await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask", mode: "background" }, undefined, undefined, ctx);
+	await tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Finish", mode: "background" }, undefined, undefined, ctx);
+	await tick();
+	const [asker, finisher] = harness.children;
+	// A background child relays only the outside-path consent (#3612); the parent is idle meanwhile.
+	asker!.emit({ type: "extension_ui_request", id: "u1", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /elsewhere" });
+	await tick();
+	assert.equal(dialogs.length, 1, "the human decision is pending");
+	finisher!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	finisher!.emit({ type: "agent_settled" });
+	await tick();
+	await tick();
+	assert.equal(userMessages.length, 0, "no automatic turn starts while the decision is pending");
+	answer(true);
+	await tick();
+	await tick();
+	assert.equal(userMessages.length, 1, "the owed wake goes out once the decision is answered");
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 R3-001: a queued send whose tool call is aborted is cancelled at once, never prompts and opens no Herdr interval", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toA = tool.execute("send-a", { recipient_session_id: "peer-a", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const toB = tool.execute("send-b", { recipient_session_id: "peer-b", message: "to b", reason: "because peer B needs it" }, call.signal, undefined, ctx);
+	await tick();
+	call.abort();
+	const settled = await Promise.race([toB.then(result => result.content[0].text), tick().then(() => "still pending")]);
+	assert.equal(settled, "Cross-orchestrator communication was cancelled.", "the aborted send does not wait for the unrelated earlier dialog");
+	answers[0]!("Deny");
+	assert.match((await toA).content[0].text, /denied by user/);
+	await tick();
+	await tick();
+	assert.equal(dialogs.length, 1, "the aborted send never shows its consent prompt");
+	assert.deepEqual(sent, []);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }, { active: false }]);
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 R4-001: a queued recipient selection whose tool call is aborted returns the cancelled result and never shows the select", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const records = [
+		{ version: 1, sessionId: "alpha", endpoint: "/alpha.sock", createdAt: 1 },
+		{ version: 1, sessionId: "beta", endpoint: "/beta.sock", createdAt: 2 },
+	];
+	const registry = { list: async () => [], listActivations: async () => records };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toAlpha = tool.execute("send-a", { recipient_session_id: "alpha", message: "to alpha", reason: "because alpha needs it" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const picked = tool.execute("send-pick", { message: "to someone", reason: "because a peer needs it" }, call.signal, undefined, ctx);
+	await tick();
+	call.abort();
+	const result = await picked;
+	assert.equal(result.content[0].text, "Message selection was cancelled.");
+	assert.equal((result.details as { error?: string }).error, "cancelled");
+	answers[0]!("Deny");
+	assert.match((await toAlpha).content[0].text, /denied by user/);
+	await tick();
+	await tick();
+	assert.equal(dialogs.length, 1, "the aborted selection never shows its select");
+	assert.ok(!dialogs.some(dialog => dialog.startsWith("select:Select recipient orchestrator")));
+	assert.deepEqual(sent, []);
+	await h.fire("session_shutdown", ctx);
+});
+
+// Pi dismisses a dialog whose `signal` aborts; a dismissed select resolves undefined.
+const dismissibleSelect = () => {
+	const shown: string[] = [];
+	const answers: Array<(value: string | undefined) => void> = [];
+	const select = (title: string, _options: string[], opts?: { signal?: AbortSignal }) => new Promise<string | undefined>(resolve => {
+		shown.push(title);
+		answers.push(resolve);
+		opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+	});
+	return { shown, answers, select };
+};
+
+test("S6 R4-001: a relayed dialog whose child exits while it is shown is dismissed and the next decision is shown", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	const { shown, answers, select } = dismissibleSelect();
+	(ctx.ui as { select: unknown }).select = select;
+	await fire("session_start", ctx);
+	const first = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask first" }, undefined, undefined, ctx);
+	const second = tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Ask second" }, undefined, undefined, ctx);
+	await tick();
+	const [exiting, waiting] = harness.children;
+	exiting!.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts"] });
+	await tick();
+	waiting!.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src"] });
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?"]);
+	exiting!.exit(1);
+	await first;
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?", "❀ Which dir?"], "the exited child's dialog is dismissed and the queue continues");
+	answers[1]!("src");
+	await tick();
+	await tick();
+	assert.deepEqual(waiting!.written.filter((frame: { type?: string }) => frame.type === "extension_ui_response"), [{ type: "extension_ui_response", id: "u2", value: "src" }]);
+	assert.deepEqual(herdrBlocked({ events }), [
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+	]);
+	waiting!.emit({ type: "agent_end", messages: [] });
+	waiting!.emit({ type: "agent_settled" });
+	await second;
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 R4-001: a queued relayed dialog of a child that is cancelled is skipped and the queue continues", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	const { shown, answers, select } = dismissibleSelect();
+	(ctx.ui as { select: unknown }).select = select;
+	await fire("session_start", ctx);
+	const first = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask first" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const second = tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Ask second" }, call.signal, undefined, ctx);
+	await tick();
+	const [asking, cancelled] = harness.children;
+	asking!.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts"] });
+	await tick();
+	cancelled!.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src"] });
+	await tick();
+	call.abort();
+	cancelled!.exit(1);
+	await second;
+	answers[0]!("a.ts");
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?"], "the cancelled child's queued dialog is never shown");
+	assert.deepEqual(herdrBlocked({ events }), [{ active: true, label: "Subagent dialog awaiting input" }, { active: false }]);
+	asking!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	asking!.emit({ type: "agent_settled" });
+	await first;
+	await fire("session_shutdown", ctx);
+});
+
