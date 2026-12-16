@@ -418,6 +418,43 @@ test("S8: the extension counts the lines of a session's untracked files", async 
 	assert.deepEqual(h.read().changes!.summary, { files: 2, added: 4, deleted: 0 });
 });
 
+test("GPUI-owned RPC keeps Herdr's file feed live and never publishes a failed status as clean", async (t) => {
+	let status = { code: 0, stdout: " M file.ts\0" };
+	let statuses = 0;
+	const h = feedHarness(t, {
+		rootExists: () => true,
+		git: () => async (args) => {
+			if (args[0] === "status") {
+				statuses++;
+				return status;
+			}
+			return { code: 0, stdout: args[0] === "symbolic-ref" ? "main\n" : "" };
+		},
+	}, { ...GENTLE_ENV, [INTERACTIVE_HOST_ENV]: "1", GENTLE_SHELL_GPUI_GIT_OWNER: "1" });
+	const ctx = fakeCtx({ mode: "rpc", cwd: h.agentDir });
+	ctx.entries.push({ type: "custom", customType: SESSION_WORKTREE_ENTRY, data: { sessionId: "sess-1", root: h.agentDir } });
+	t.after(() => h.fire("session_shutdown", {}, ctx));
+	await h.start(ctx);
+	assert.equal(statuses, 1);
+	assert.equal(h.read().changes?.files[0].path, "file.ts");
+	assert.equal(h.read().project.dirty, 1);
+	status = { code: 128, stdout: "" };
+	h.fire("agent_settled", {}, ctx);
+	await settle();
+	h.clock.run();
+	assert.equal(statuses, 2);
+	assert.equal(h.read().changes, null);
+	assert.equal(h.read().project.dirty, null);
+
+	status = { code: 0, stdout: "" };
+	h.fire("agent_settled", {}, ctx);
+	await settle();
+	h.clock.run();
+	assert.equal(statuses, 3);
+	assert.deepEqual(h.read().changes?.files, []);
+	assert.equal(h.read().project.dirty, 0);
+});
+
 // ---- Store and debounce ----
 
 test("S2: the store replaces the file atomically with a private file and leaves no temp file", (t) => {
@@ -601,6 +638,7 @@ test("S4: `rpc` is true only for declared commands; undeclared extension command
 		commands: [
 			{ name: "gentle:status", description: "notify only", source: "extension" },
 			{ name: "gentle:persona", description: "select + notify", source: "extension" },
+			{ name: "gentle:review-session-permission", description: "RDD prompts", source: "extension" },
 			{ name: "gentle:panel", description: "ui.custom sheet", source: "extension" },
 			{ name: "gentle:customize", description: "refuses outside the TUI", source: "extension" },
 			{ name: "gentle:guide", description: "TUI only", source: "extension" },
@@ -612,7 +650,7 @@ test("S4: `rpc` is true only for declared commands; undeclared extension command
 	}));
 	const rpc = Object.fromEntries(snapshot.commands.items.filter((item) => item.source !== "builtin").map((item) => [item.name, item.rpc]));
 	assert.deepEqual(rpc, {
-		"gentle:status": true, "gentle:persona": true,
+		"gentle:status": true, "gentle:persona": true, "gentle:review-session-permission": true,
 		"gentle:panel": false, "gentle:customize": false, "gentle:guide": false, "third-party:thing": false, "gentle:status:2": false,
 		review: true, "skill:odd": true,
 	});
